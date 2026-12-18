@@ -1,0 +1,19 @@
+[package]
+name = "subrender"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["jidoughost <hello@jidoughost.com>"]
+description = "Pure-Rust subtitle parser, software font rasterizer, and deterministic integer YUV420p compositor."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/JidouGhost-TL/subrender-rs"
+homepage = "https://github.com/JidouGhost-TL/subrender-rs"
+documentation = "https://docs.rs/subrender"
+readme = "README.md"
+keywords = ["subtitle", "srt", "ass", "yuv420", "rasterizer"]
+categories = ["multimedia::video", "graphics", "parser-implementations", "wasm"]
+
+[dependencies]
+fontdue = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
