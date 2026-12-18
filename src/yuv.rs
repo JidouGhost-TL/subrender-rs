@@ -3,7 +3,11 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SubrenderError;
-use crate::raster::RenderedOverlay;
+use crate::raster::{over_straight, try_alloc_zeroed, RenderedOverlay};
+
+/// Default maximum pixel area for an intermediate full-resolution RGBA composite buffer
+/// when multiple overlapping overlays are blended together via [`blend_overlays_yuv420`].
+pub const DEFAULT_MAX_COMPOSITE_PIXELS: usize = 4_194_304;
 
 /// Color matrix and range used for deterministic integer RGB-to-YUV conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -20,7 +24,11 @@ pub enum ColorMatrix {
     Bt709Full,
 }
 
-/// Inclusive pixel and 16-pixel macroblock row bounds modified by an overlay blend.
+/// Inclusive pixel and 16-pixel macroblock row bounds covered by non-zero overlay alpha.
+///
+/// Note: bounds describe the tight bounding box of all visible pixels where overlay alpha
+/// was `> 0`, even when blending happens to leave an individual destination byte numerically
+/// unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DirtyRegion {
     /// Inclusive minimum modified X pixel coordinate.
@@ -64,9 +72,9 @@ impl DirtyRegion {
 
 /// Mutable planar YUV420p frame view with explicit luma and chroma strides.
 pub struct Yuv420PlanesMut<'a> {
-    /// Frame width in pixels (must be non-zero and even).
+    /// Frame width in pixels (must be non-zero, even, and `<= u32::MAX`).
     pub width: usize,
-    /// Frame height in pixels (must be non-zero and even).
+    /// Frame height in pixels (must be non-zero, even, and `<= u32::MAX`).
     pub height: usize,
     /// Stride in bytes between consecutive rows in `y` (`>= width`).
     pub y_stride: usize,
@@ -110,6 +118,12 @@ impl<'a> Yuv420PlanesMut<'a> {
             return Err(SubrenderError::InvalidYuvPlanes(
                 "width and height must be non-zero".to_string(),
             ));
+        }
+        if self.width > u32::MAX as usize || self.height > u32::MAX as usize {
+            return Err(SubrenderError::InvalidYuvPlanes(format!(
+                "YUV420p dimensions ({}x{}) exceed u32::MAX",
+                self.width, self.height
+            )));
         }
         if self.width % 2 != 0 || self.height % 2 != 0 {
             return Err(SubrenderError::InvalidYuvPlanes(format!(
@@ -170,8 +184,15 @@ impl<'a> Yuv420PlanesMut<'a> {
     }
 }
 
-/// Converts an 8-bit RGB triple into 8-bit `(Y, Cb, Cr)` using pure integer
-/// fixed-point arithmetic (8-bit fractional precision, rounded to nearest).
+/// Converts an 8-bit RGB triple into 8-bit `(Y, Cb, Cr)` using deterministic 8-bit
+/// fixed-point integer arithmetic (scaled by 256, rounded to nearest).
+///
+/// # Numerical Tolerance
+///
+/// Coefficients are 8-bit fixed-point approximations of the ITU-R BT.601 and BT.709
+/// matrices chosen so that neutral grays `(v, v, v)` map to exact `(Cb, Cr) = (128, 128)`
+/// and black/white endpoints match exact studio/full limits. Individual saturated channels
+/// are within `±1` LSB of the double-precision ITU-R equations.
 #[must_use]
 pub const fn rgb_to_yuv(r: u8, g: u8, b: u8, matrix: ColorMatrix) -> (u8, u8, u8) {
     let r = r as i32;
@@ -239,16 +260,16 @@ const fn blend_u8(src: u8, dst: u8, alpha: u8) -> u8 {
     ((src as u32 * a + dst as u32 * (255 - a) + 127) / 255) as u8
 }
 
-/// Deterministically blends a straight-RGBA [`RenderedOverlay`] onto planar
+/// Deterministically blends a single straight-RGBA [`RenderedOverlay`] onto planar
 /// YUV420p buffers using pure integer arithmetic.
 ///
 /// - Luma (`Y`) is alpha-blended per pixel: `(src * a + dst * (255 - a) + 127) / 255`.
-/// - Chroma (`Cb`, `Cr`) is box-averaged over each 2x2 luma block with
-///   alpha-weighted chroma and averaged alpha.
+/// - Chroma (`Cb`, `Cr`) uses single-rounding 2x2 box-filtered blending:
+///   `(sum(ch * a) + dst * (1020 - sum_a) + 510) / 1020`.
 /// - Returns `Ok(None)` if the overlay is empty, completely outside the frame,
 ///   or has zero alpha on every visible pixel.
-/// - Returns `Ok(Some(DirtyRegion))` reporting the exact pixel bounding box and
-///   inclusive 16-pixel macroblock row range (`min_mb_row..=max_mb_row`) touched.
+/// - Returns `Ok(Some(DirtyRegion))` reporting the exact non-zero alpha pixel bounding box
+///   and inclusive 16-pixel macroblock row range (`min_mb_row..=max_mb_row`) touched.
 pub fn blend_overlay_yuv420(
     planes: &mut Yuv420PlanesMut<'_>,
     overlay: &RenderedOverlay,
@@ -312,7 +333,7 @@ pub fn blend_overlay_yuv420(
         return Ok(None);
     }
 
-    // Pass 2: Blend 2x2 subsampled chroma (Cb, Cr) over all affected chroma blocks.
+    // Pass 2: Blend 2x2 subsampled chroma (Cb, Cr) with single final rounding.
     let cx_start = min_x / 2;
     let cx_end = max_x / 2;
     let cy_start = min_y / 2;
@@ -362,16 +383,12 @@ pub fn blend_overlay_yuv420(
                 continue;
             }
 
-            let avg_a = ((sum_a + 2) / 4).min(255) as u8;
-            if avg_a == 0 {
-                continue;
-            }
-            let avg_cb = ((sum_cb_a + sum_a / 2) / sum_a).min(255) as u8;
-            let avg_cr = ((sum_cr_a + sum_a / 2) / sum_a).min(255) as u8;
-
+            let inv_sum_a = 1020 - sum_a;
             let uv_idx = uv_row + cx;
-            planes.cb[uv_idx] = blend_u8(avg_cb, planes.cb[uv_idx], avg_a);
-            planes.cr[uv_idx] = blend_u8(avg_cr, planes.cr[uv_idx], avg_a);
+            let dst_cb = u32::from(planes.cb[uv_idx]);
+            let dst_cr = u32::from(planes.cr[uv_idx]);
+            planes.cb[uv_idx] = ((sum_cb_a + dst_cb * inv_sum_a + 510) / 1020).min(255) as u8;
+            planes.cr[uv_idx] = ((sum_cr_a + dst_cr * inv_sum_a + 510) / 1020).min(255) as u8;
         }
     }
 
@@ -383,4 +400,158 @@ pub fn blend_overlay_yuv420(
         min_mb_row: min_y / 16,
         max_mb_row: max_y / 16,
     }))
+}
+
+/// Deterministically blends multiple straight-RGBA [`RenderedOverlay`]s onto planar
+/// YUV420p buffers in input order (painter's algorithm: later overlays paint over
+/// earlier ones).
+///
+/// All planes and overlays are validated before any destination pixel is modified.
+/// When two or more overlays share any 2x2 chroma block, they are composited at full
+/// RGBA resolution first before chroma downsampling so overlapping overlays never
+/// double-saturate shared chroma samples.
+pub fn blend_overlays_yuv420(
+    planes: &mut Yuv420PlanesMut<'_>,
+    overlays: &[&RenderedOverlay],
+    matrix: ColorMatrix,
+) -> Result<Option<DirtyRegion>, SubrenderError> {
+    blend_overlays_yuv420_with_limit(planes, overlays, matrix, DEFAULT_MAX_COMPOSITE_PIXELS)
+}
+
+pub(crate) fn blend_overlays_yuv420_with_limit(
+    planes: &mut Yuv420PlanesMut<'_>,
+    overlays: &[&RenderedOverlay],
+    matrix: ColorMatrix,
+    max_composite_pixels: usize,
+) -> Result<Option<DirtyRegion>, SubrenderError> {
+    planes.validate()?;
+    for ov in overlays {
+        ov.validate()?;
+    }
+
+    // Collect overlays that intersect the frame.
+    let mut visible: Vec<(&RenderedOverlay, usize, usize, usize, usize)> = Vec::new();
+    for &ov in overlays {
+        if ov.is_empty() {
+            continue;
+        }
+        let ox = ov.x as usize;
+        let oy = ov.y as usize;
+        if ox >= planes.width || oy >= planes.height {
+            continue;
+        }
+        let clip_w = (ov.width as usize).min(planes.width - ox);
+        let clip_h = (ov.height as usize).min(planes.height - oy);
+        if clip_w == 0 || clip_h == 0 {
+            continue;
+        }
+        visible.push((ov, ox, oy, ox + clip_w, oy + clip_h));
+    }
+
+    if visible.is_empty() {
+        return Ok(None);
+    }
+    if visible.len() == 1 {
+        return blend_overlay_yuv420(planes, visible[0].0, matrix);
+    }
+
+    // Check if any pair of visible overlays shares a 2x2 chroma block.
+    let mut any_chroma_overlap = false;
+    'outer: for i in 0..visible.len() {
+        let (_, ax0, ay0, ax1, ay1) = visible[i];
+        let acx0 = ax0 / 2;
+        let acy0 = ay0 / 2;
+        let acx1 = (ax1 - 1) / 2;
+        let acy1 = (ay1 - 1) / 2;
+        for &(_, bx0, by0, bx1, by1) in &visible[i + 1..] {
+            let bcx0 = bx0 / 2;
+            let bcy0 = by0 / 2;
+            let bcx1 = (bx1 - 1) / 2;
+            let bcy1 = (by1 - 1) / 2;
+            if acx0 <= bcx1 && bcx0 <= acx1 && acy0 <= bcy1 && bcy0 <= acy1 {
+                any_chroma_overlap = true;
+                break 'outer;
+            }
+        }
+    }
+
+    if !any_chroma_overlap {
+        let mut merged: Option<DirtyRegion> = None;
+        for (ov, _, _, _, _) in visible {
+            if let Some(dirty) = blend_overlay_yuv420(planes, ov, matrix)? {
+                merged = Some(match merged {
+                    Some(prev) => prev.union(dirty),
+                    None => dirty,
+                });
+            }
+        }
+        return Ok(merged);
+    }
+
+    // Composite all visible overlays at full RGBA resolution into a bounded union buffer.
+    let mut ux0 = usize::MAX;
+    let mut uy0 = usize::MAX;
+    let mut ux1 = 0usize;
+    let mut uy1 = 0usize;
+    for &(_, x0, y0, x1, y1) in &visible {
+        ux0 = ux0.min(x0);
+        uy0 = uy0.min(y0);
+        ux1 = ux1.max(x1);
+        uy1 = uy1.max(y1);
+    }
+
+    let comp_w = ux1 - ux0;
+    let comp_h = uy1 - uy0;
+    let comp_pixels = comp_w
+        .checked_mul(comp_h)
+        .ok_or(SubrenderError::ResourceLimitExceeded {
+            what: "composite_overlay_pixels",
+            actual: usize::MAX,
+            limit: max_composite_pixels,
+        })?;
+    if comp_pixels > max_composite_pixels {
+        return Err(SubrenderError::ResourceLimitExceeded {
+            what: "composite_overlay_pixels",
+            actual: comp_pixels,
+            limit: max_composite_pixels,
+        });
+    }
+    let comp_bytes = comp_pixels
+        .checked_mul(4)
+        .ok_or(SubrenderError::AllocationFailed { bytes: usize::MAX })?;
+    let mut rgba = try_alloc_zeroed(comp_bytes)?;
+
+    for (ov, ox, oy, ox_end, oy_end) in visible {
+        let ow = ov.width as usize;
+        for fy in oy..oy_end {
+            let src_row = (fy - oy) * ow * 4;
+            let dst_row = (fy - uy0) * comp_w * 4;
+            for fx in ox..ox_end {
+                let s_off = src_row + (fx - ox) * 4;
+                let sa = ov.rgba[s_off + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let src_px = [ov.rgba[s_off], ov.rgba[s_off + 1], ov.rgba[s_off + 2], sa];
+                let d_off = dst_row + (fx - ux0) * 4;
+                let dst_px = [
+                    rgba[d_off],
+                    rgba[d_off + 1],
+                    rgba[d_off + 2],
+                    rgba[d_off + 3],
+                ];
+                let out_px = over_straight(src_px, dst_px);
+                rgba[d_off..d_off + 4].copy_from_slice(&out_px);
+            }
+        }
+    }
+
+    let composited = RenderedOverlay {
+        x: ux0 as u32,
+        y: uy0 as u32,
+        width: comp_w as u32,
+        height: comp_h as u32,
+        rgba,
+    };
+    blend_overlay_yuv420(planes, &composited, matrix)
 }

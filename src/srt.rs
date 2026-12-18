@@ -1,53 +1,92 @@
-use crate::cue::{strip_override_tags_and_extract_align, Alignment, Cue};
+use crate::cue::{strip_override_tags_and_extract_align, Alignment, Cue, LineIter, ParseLimits};
 use crate::error::SubrenderError;
 
-/// Parses a SubRip (`.srt`) subtitle document into a list of validated [`Cue`]s.
+/// Parses a SubRip (`.srt`) subtitle document using default [`ParseLimits`].
 ///
-/// Handles:
-/// - Optional leading UTF-8 BOM (`\u{FEFF}`).
-/// - `\r\n`, `\n`, and `\r` line endings.
-/// - Comma (`,`) or dot (`.`) millisecond separators.
-/// - Multi-line cue bodies.
-/// - Basic inline HTML formatting tags (`<i>`, `<b>`, `<u>`, `<s>`, `<font ...>`).
-/// - Override blocks (`{...}`), extracting `{\an1}`..`{\an9}` into [`Cue::align`].
+/// See [`parse_srt_with_limits`] for the full parsing and strictness rules.
 pub fn parse_srt(input: &str) -> Result<Vec<Cue>, SubrenderError> {
+    parse_srt_with_limits(input, &ParseLimits::default())
+}
+
+/// Parses a SubRip (`.srt`) subtitle document into a list of validated [`Cue`]s
+/// while enforcing `limits`.
+///
+/// # Format & Strictness Policy
+/// - Strips an optional leading UTF-8 BOM (`\u{FEFF}`).
+/// - Accepts `\r\n`, `\n`, and standalone `\r` line endings without copying the document.
+/// - Accepts comma (`,`) or dot (`.`) millisecond separators with 1 to 3 fractional digits
+///   (`"5"` = 500 ms, `"50"` = 500 ms, `"050"` = 50 ms).
+/// - Rejects duplicate `-->` arrows and malformed trailing tokens after the end timestamp;
+///   only standard SRT coordinate attributes (`X1:<u32>`, `X2:<u32>`, `Y1:<u32>`, `Y2:<u32>`,
+///   case-insensitive) are accepted as trailing timing-line tokens.
+/// - Strips basic inline HTML formatting tags (`<i>`, `<b>`, `<u>`, `<s>`, `<font ...>`)
+///   and `{...}` override blocks in strict `O(n)` time, mapping `{\an1}`..`{\an9}` to
+///   [`Cue::align`].
+pub fn parse_srt_with_limits(
+    input: &str,
+    limits: &ParseLimits,
+) -> Result<Vec<Cue>, SubrenderError> {
+    if input.len() > limits.max_input_bytes {
+        return Err(SubrenderError::ResourceLimitExceeded {
+            what: "input_bytes",
+            actual: input.len(),
+            limit: limits.max_input_bytes,
+        });
+    }
+
     let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
-
+    let mut lines = LineIter::new(stripped).peekable();
+    let mut line_count: usize = 0;
+    let mut total_text_bytes: usize = 0;
     let mut cues = Vec::new();
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut idx = 0;
+    let mut block: Vec<(usize, &str)> = Vec::new();
 
-    while idx < lines.len() {
-        // Skip blank lines between cues.
-        while idx < lines.len() && lines[idx].trim().is_empty() {
-            idx += 1;
+    loop {
+        // Skip blank lines between cue blocks.
+        while let Some(&raw) = lines.peek() {
+            if !raw.trim().is_empty() {
+                break;
+            }
+            lines.next();
+            line_count += 1;
+            check_line_limits(line_count, raw.len(), limits)?;
         }
-        if idx >= lines.len() {
+
+        if lines.peek().is_none() {
             break;
         }
 
-        // Collect all lines belonging to this cue block.
-        let block_start_line = idx + 1; // 1-based
-        let mut block_lines = Vec::new();
-        while idx < lines.len() && !lines[idx].trim().is_empty() {
-            block_lines.push((idx + 1, lines[idx]));
-            idx += 1;
+        block.clear();
+        while let Some(&raw) = lines.peek() {
+            if raw.trim().is_empty() {
+                break;
+            }
+            lines.next();
+            line_count += 1;
+            check_line_limits(line_count, raw.len(), limits)?;
+            block.push((line_count, raw));
         }
 
-        if block_lines.is_empty() {
+        if block.is_empty() {
             continue;
         }
 
-        // First line may be a numeric cue index, or directly the timing line.
-        let timing_pos = if block_lines[0].1.contains("-->") {
+        if cues.len() >= limits.max_cues {
+            return Err(SubrenderError::ResourceLimitExceeded {
+                what: "cues",
+                actual: cues.len() + 1,
+                limit: limits.max_cues,
+            });
+        }
+
+        let block_start_line = block[0].0;
+        let timing_pos = if block[0].1.contains("-->") {
             0
-        } else if block_lines.len() >= 2 && block_lines[1].1.contains("-->") {
-            // Optional sequence index line; verify it is digits.
-            let seq = block_lines[0].1.trim();
+        } else if block.len() >= 2 && block[1].1.contains("-->") {
+            let seq = block[0].1.trim();
             if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(SubrenderError::ParseError {
-                    line: block_lines[0].0,
+                    line: block[0].0,
                     message: format!("invalid SRT cue index: '{seq}'"),
                 });
             }
@@ -59,31 +98,77 @@ pub fn parse_srt(input: &str) -> Result<Vec<Cue>, SubrenderError> {
             });
         };
 
-        let (timing_line_no, timing_line) = block_lines[timing_pos];
+        let (timing_line_no, timing_line) = block[timing_pos];
         let (start_ms, end_ms) = parse_srt_timing_line(timing_line, timing_line_no)?;
         if start_ms > end_ms {
             return Err(SubrenderError::InvalidCueRange { start_ms, end_ms });
         }
 
-        let mut cleaned_lines = Vec::new();
+        let mut text = String::new();
         let mut align: Option<Alignment> = None;
 
-        for &(_, raw_line) in &block_lines[timing_pos + 1..] {
+        for (i, &(_, raw_line)) in block[timing_pos + 1..].iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
             let (no_overrides, line_align) = strip_override_tags_and_extract_align(raw_line);
             if align.is_none() {
                 align = line_align;
             }
             let cleaned = strip_basic_html_tags(&no_overrides);
-            cleaned_lines.push(cleaned);
+            text.push_str(&cleaned);
+            if text.len() > limits.max_cue_text_bytes {
+                return Err(SubrenderError::ResourceLimitExceeded {
+                    what: "cue_text_bytes",
+                    actual: text.len(),
+                    limit: limits.max_cue_text_bytes,
+                });
+            }
         }
 
-        let text = cleaned_lines.join("\n");
+        total_text_bytes = total_text_bytes.checked_add(text.len()).ok_or(
+            SubrenderError::ResourceLimitExceeded {
+                what: "total_text_bytes",
+                actual: usize::MAX,
+                limit: limits.max_total_text_bytes,
+            },
+        )?;
+        if total_text_bytes > limits.max_total_text_bytes {
+            return Err(SubrenderError::ResourceLimitExceeded {
+                what: "total_text_bytes",
+                actual: total_text_bytes,
+                limit: limits.max_total_text_bytes,
+            });
+        }
+
         let mut cue = Cue::new(start_ms, end_ms, text)?;
         cue.align = align;
         cues.push(cue);
     }
 
     Ok(cues)
+}
+
+fn check_line_limits(
+    line_count: usize,
+    line_bytes: usize,
+    limits: &ParseLimits,
+) -> Result<(), SubrenderError> {
+    if line_count > limits.max_lines {
+        return Err(SubrenderError::ResourceLimitExceeded {
+            what: "lines",
+            actual: line_count,
+            limit: limits.max_lines,
+        });
+    }
+    if line_bytes > limits.max_line_bytes {
+        return Err(SubrenderError::ResourceLimitExceeded {
+            what: "line_bytes",
+            actual: line_bytes,
+            limit: limits.max_line_bytes,
+        });
+    }
+    Ok(())
 }
 
 fn parse_srt_timing_line(line: &str, line_no: usize) -> Result<(u64, u64), SubrenderError> {
@@ -94,23 +179,53 @@ fn parse_srt_timing_line(line: &str, line_no: usize) -> Result<(u64, u64), Subre
             message: "missing '-->' separator in SRT timing line".to_string(),
         })?;
 
+    if rhs.contains("-->") {
+        return Err(SubrenderError::ParseError {
+            line: line_no,
+            message: "duplicate '-->' separator in SRT timing line".to_string(),
+        });
+    }
+
     let start_str = lhs.trim();
-    // End timestamp may be followed by optional positioning coordinates (e.g. X1:0 X2:100).
-    let end_str = rhs
-        .split_whitespace()
+    let mut rhs_tokens = rhs.split_whitespace();
+    let end_str = rhs_tokens
         .next()
         .ok_or_else(|| SubrenderError::ParseError {
             line: line_no,
             message: "missing end timestamp in SRT timing line".to_string(),
         })?;
 
+    // Only valid SRT positioning coordinates (X1/X2/Y1/Y2:<u32>) may follow the end timestamp.
+    for token in rhs_tokens {
+        if !is_valid_srt_coord_token(token) {
+            return Err(SubrenderError::ParseError {
+                line: line_no,
+                message: format!("unexpected trailing token '{token}' in SRT timing line"),
+            });
+        }
+    }
+
     let start_ms = parse_srt_timestamp(start_str, line_no)?;
     let end_ms = parse_srt_timestamp(end_str, line_no)?;
     Ok((start_ms, end_ms))
 }
 
+fn is_valid_srt_coord_token(token: &str) -> bool {
+    let Some((key, val)) = token.split_once(':') else {
+        return false;
+    };
+    let valid_key = key.eq_ignore_ascii_case("x1")
+        || key.eq_ignore_ascii_case("x2")
+        || key.eq_ignore_ascii_case("y1")
+        || key.eq_ignore_ascii_case("y2");
+    valid_key
+        && !val.is_empty()
+        && val.bytes().all(|b| b.is_ascii_digit())
+        && val.parse::<u32>().is_ok()
+}
+
 fn parse_srt_timestamp(ts: &str, line_no: usize) -> Result<u64, SubrenderError> {
-    // Format: HH:MM:SS,mmm or HH:MM:SS.mmm
+    // Format: HH:MM:SS,mmm or HH:MM:SS.mmm (1..=3 fractional digits)
     let (hms, frac) = ts
         .split_once(',')
         .or_else(|| ts.split_once('.'))
@@ -194,26 +309,46 @@ fn parse_fractional_ms(frac: &str, line_no: usize) -> Result<u64, SubrenderError
 }
 
 /// Strips basic inline SRT HTML tags (`<i>`, `<b>`, `<u>`, `<s>`, `<font ...>` and
-/// their closing tags) case-insensitively while preserving literal `<` characters
-/// that are not part of a recognized tag.
+/// their closing tags) case-insensitively in strict `O(n)` time while preserving
+/// literal `<` characters that are not part of a recognized tag.
 fn strip_basic_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
+    // Monotonic cursor for the next '>' at or after i + 1; None means no '>' remains.
+    let mut next_gt: Option<usize> = input.find('>');
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some(rel_end) = input[i + 1..].find('>') {
-                let inner = input[i + 1..i + 1 + rel_end].trim();
-                if is_basic_srt_tag(inner) {
-                    i += rel_end + 2;
+            // Advance monotonic next_gt so it is strictly > i.
+            while let Some(gt) = next_gt {
+                if gt > i {
+                    break;
+                }
+                next_gt = input[i + 1..].find('>').map(|rel| i + 1 + rel);
+            }
+            match next_gt {
+                Some(gt) => {
+                    let inner = input[i + 1..gt].trim();
+                    if is_basic_srt_tag(inner) {
+                        i = gt + 1;
+                        continue;
+                    }
+                    // Not a basic SRT tag; emit literal '<' and advance 1 byte.
+                    out.push('<');
+                    i += 1;
                     continue;
+                }
+                None => {
+                    // No '>' anywhere in the remaining suffix: copy verbatim in O(n) and stop.
+                    out.push_str(&input[i..]);
+                    break;
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let next_lt = input[i..].find('<').unwrap_or(bytes.len() - i);
+        out.push_str(&input[i..i + next_lt]);
+        i += next_lt;
     }
 
     out

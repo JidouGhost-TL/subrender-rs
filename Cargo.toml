@@ -12,6 +12,14 @@ documentation = "https://docs.rs/subrender"
 readme = "README.md"
 keywords = ["subtitle", "srt", "ass", "yuv420", "rasterizer"]
 categories = ["multimedia::video", "graphics", "parser-implementations", "wasm"]
+include = [
+    "src/**",
+    "tests/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
 
 [dependencies]
 fontdue = "0.9"

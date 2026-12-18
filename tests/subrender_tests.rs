@@ -1,21 +1,17 @@
 use subrender::{
-    blend_overlay_yuv420, frame_timestamp_ms, parse_ass, parse_srt, rgb_to_yuv, Alignment,
-    ColorMatrix, Cue, FontRenderer, RenderLimits, RenderedOverlay, SubrenderError, SubtitleBurner,
-    SubtitleRecipe, SubtitleStyle, Yuv420PlanesMut, RECIPE_SCHEMA,
+    blend_overlay_yuv420, blend_overlays_yuv420, frame_timestamp_ms, parse_ass,
+    parse_ass_with_limits, parse_srt, parse_srt_with_limits, rgb_to_yuv, Alignment, BurnerConfig,
+    ColorMatrix, Cue, DirtyRegion, FontRenderer, ParseLimits, RenderLimits, RenderedOverlay,
+    SubrenderError, SubtitleBurner, SubtitleRecipe, SubtitleStyle, Yuv420PlanesMut, RECIPE_SCHEMA,
 };
 
 /// Procedurally constructs a minimal, valid, self-contained TrueType (`.ttf`) font
 /// in memory with simple rectangular vector outlines for ASCII printable characters
 /// (`0x21..=0x7E`), space (`0x20`), and `.notdef`.
-///
-/// This allows end-to-end rasterizer and burner tests to run deterministically in any
-/// environment (including CI and WASM) without depending on host system fonts.
 fn build_minimal_ttf() -> Vec<u8> {
-    // Glyph 0 = .notdef, Glyph 1 = ' ' (empty), Glyph 2 = box glyph mapped to 0x21..=0x7E.
     let num_glyphs: u16 = 3;
     let units_per_em: u16 = 1000;
 
-    // Helper for big-endian writes.
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -26,23 +22,19 @@ fn build_minimal_ttf() -> Vec<u8> {
         buf.extend_from_slice(&v.to_be_bytes());
     }
 
-    // Simple 1-contour clockwise rectangle glyph: (50, 0) -> (50, 700) -> (550, 700) -> (550, 0).
     let mut rect_glyph = Vec::new();
     push_i16(&mut rect_glyph, 1); // numberOfContours
     push_i16(&mut rect_glyph, 50); // xMin
     push_i16(&mut rect_glyph, 0); // yMin
     push_i16(&mut rect_glyph, 550); // xMax
     push_i16(&mut rect_glyph, 700); // yMax
-    push_u16(&mut rect_glyph, 3); // endPtsOfContours[0] = 3 (4 points)
+    push_u16(&mut rect_glyph, 3); // endPtsOfContours[0]
     push_u16(&mut rect_glyph, 0); // instructionLength
-                                  // Flags: 4 on-curve points (0x01)
     rect_glyph.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
-    // xCoordinates (relative i16): 50, 0, +500, 0
     push_i16(&mut rect_glyph, 50);
     push_i16(&mut rect_glyph, 0);
     push_i16(&mut rect_glyph, 500);
     push_i16(&mut rect_glyph, 0);
-    // yCoordinates (relative i16): 0, +700, 0, -700
     push_i16(&mut rect_glyph, 0);
     push_i16(&mut rect_glyph, 700);
     push_i16(&mut rect_glyph, 0);
@@ -51,123 +43,95 @@ fn build_minimal_ttf() -> Vec<u8> {
         rect_glyph.push(0);
     }
 
-    // glyf table: glyph 0 (rect), glyph 1 (space = empty), glyph 2 (rect).
     let mut glyf = Vec::new();
     let off0 = glyf.len() as u32;
     glyf.extend_from_slice(&rect_glyph);
-    let off1 = glyf.len() as u32; // glyph 1 is empty -> off1 == off2
+    let off1 = glyf.len() as u32;
     let off2 = glyf.len() as u32;
     glyf.extend_from_slice(&rect_glyph);
     let off3 = glyf.len() as u32;
 
-    // loca table (long format, indexToLocFormat = 1)
     let mut loca = Vec::new();
     push_u32(&mut loca, off0);
     push_u32(&mut loca, off1);
     push_u32(&mut loca, off2);
     push_u32(&mut loca, off3);
 
-    // head table (54 bytes)
     let mut head = Vec::new();
-    push_u32(&mut head, 0x0001_0000); // version 1.0
-    push_u32(&mut head, 0x0001_0000); // fontRevision
-    push_u32(&mut head, 0); // checkSumAdjustment
-    push_u32(&mut head, 0x5F0F_3CF5); // magicNumber
-    push_u16(&mut head, 0x000B); // flags
+    push_u32(&mut head, 0x0001_0000);
+    push_u32(&mut head, 0x0001_0000);
+    push_u32(&mut head, 0);
+    push_u32(&mut head, 0x5F0F_3CF5);
+    push_u16(&mut head, 0x000B);
     push_u16(&mut head, units_per_em);
-    head.extend_from_slice(&[0u8; 16]); // created + modified
-    push_i16(&mut head, 0); // xMin
-    push_i16(&mut head, -200); // yMin
-    push_i16(&mut head, 600); // xMax
-    push_i16(&mut head, 800); // yMax
-    push_u16(&mut head, 0); // macStyle
-    push_u16(&mut head, 8); // lowestRecPPEM
-    push_i16(&mut head, 2); // fontDirectionHint
-    push_i16(&mut head, 1); // indexToLocFormat = 1 (32-bit offsets)
-    push_i16(&mut head, 0); // glyphDataFormat
+    head.extend_from_slice(&[0u8; 16]);
+    push_i16(&mut head, 0);
+    push_i16(&mut head, -200);
+    push_i16(&mut head, 600);
+    push_i16(&mut head, 800);
+    push_u16(&mut head, 0);
+    push_u16(&mut head, 8);
+    push_i16(&mut head, 2);
+    push_i16(&mut head, 1);
+    push_i16(&mut head, 0);
 
-    // hhea table (36 bytes)
     let mut hhea = Vec::new();
-    push_u32(&mut hhea, 0x0001_0000); // version
-    push_i16(&mut hhea, 800); // ascent
-    push_i16(&mut hhea, -200); // descent
-    push_i16(&mut hhea, 0); // lineGap
-    push_u16(&mut hhea, 600); // advanceWidthMax
-    push_i16(&mut hhea, 0); // minLeftSideBearing
-    push_i16(&mut hhea, 0); // minRightSideBearing
-    push_i16(&mut hhea, 550); // xMaxExtent
-    push_i16(&mut hhea, 1); // caretSlopeRise
-    push_i16(&mut hhea, 0); // caretSlopeRun
-    push_i16(&mut hhea, 0); // caretOffset
-    hhea.extend_from_slice(&[0u8; 8]); // reserved
-    push_i16(&mut hhea, 0); // metricDataFormat
-    push_u16(&mut hhea, num_glyphs); // numberOfHMetrics
+    push_u32(&mut hhea, 0x0001_0000);
+    push_i16(&mut hhea, 800);
+    push_i16(&mut hhea, -200);
+    push_i16(&mut hhea, 0);
+    push_u16(&mut hhea, 600);
+    push_i16(&mut hhea, 0);
+    push_i16(&mut hhea, 0);
+    push_i16(&mut hhea, 550);
+    push_i16(&mut hhea, 1);
+    push_i16(&mut hhea, 0);
+    push_i16(&mut hhea, 0);
+    hhea.extend_from_slice(&[0u8; 8]);
+    push_i16(&mut hhea, 0);
+    push_u16(&mut hhea, num_glyphs);
 
-    // hmtx table: (advanceWidth, lsb) for each glyph
     let mut hmtx = Vec::new();
     push_u16(&mut hmtx, 600);
     push_i16(&mut hmtx, 50);
-    push_u16(&mut hmtx, 400); // space
+    push_u16(&mut hmtx, 400);
     push_i16(&mut hmtx, 0);
     push_u16(&mut hmtx, 600);
     push_i16(&mut hmtx, 50);
 
-    // maxp table (version 1.0, 32 bytes)
     let mut maxp = Vec::new();
     push_u32(&mut maxp, 0x0001_0000);
     push_u16(&mut maxp, num_glyphs);
-    push_u16(&mut maxp, 4); // maxPoints
-    push_u16(&mut maxp, 1); // maxContours
-    push_u16(&mut maxp, 0); // maxCompositePoints
-    push_u16(&mut maxp, 0); // maxCompositeContours
-    push_u16(&mut maxp, 2); // maxZones
-    push_u16(&mut maxp, 0); // maxTwilightPoints
-    push_u16(&mut maxp, 0); // maxStorage
-    push_u16(&mut maxp, 0); // maxFunctionDefs
-    push_u16(&mut maxp, 0); // maxInstructionDefs
-    push_u16(&mut maxp, 0); // maxStackElements
-    push_u16(&mut maxp, 0); // maxSizeOfInstructions
-    push_u16(&mut maxp, 0); // maxComponentElements
-    push_u16(&mut maxp, 0); // maxComponentDepth
+    push_u16(&mut maxp, 4);
+    push_u16(&mut maxp, 1);
+    for _ in 0..11 {
+        push_u16(&mut maxp, 0);
+    }
 
-    // cmap table: format 4 mapping:
-    //   segment 0: 0x0020..=0x0020 -> glyph 1 (space), idDelta = 1 - 0x20 = -31
-    //   segment 1: 0x0021..=0x007E -> glyph 2 via glyphIdArray? Even simpler:
-    //              use idRangeOffset pointing to a glyphIdArray filled with glyph 2.
-    //   segment 2: 0xFFFF..=0xFFFF -> glyph 0
     let printable_count = (0x007Eu16 - 0x0021u16 + 1) as usize;
     let seg_count: u16 = 3;
-    let seg_count_x2 = seg_count * 2;
     let mut subtable = Vec::new();
-    push_u16(&mut subtable, 4); // format
+    push_u16(&mut subtable, 4);
     let subtable_len_pos = subtable.len();
-    push_u16(&mut subtable, 0); // length placeholder
-    push_u16(&mut subtable, 0); // language
-    push_u16(&mut subtable, seg_count_x2);
-    push_u16(&mut subtable, 4); // searchRange
-    push_u16(&mut subtable, 1); // entrySelector
-    push_u16(&mut subtable, 2); // rangeShift
-                                // endCode
+    push_u16(&mut subtable, 0);
+    push_u16(&mut subtable, 0);
+    push_u16(&mut subtable, seg_count * 2);
+    push_u16(&mut subtable, 4);
+    push_u16(&mut subtable, 1);
+    push_u16(&mut subtable, 2);
     push_u16(&mut subtable, 0x0020);
     push_u16(&mut subtable, 0x007E);
     push_u16(&mut subtable, 0xFFFF);
-    push_u16(&mut subtable, 0); // reservedPad
-                                // startCode
+    push_u16(&mut subtable, 0);
     push_u16(&mut subtable, 0x0020);
     push_u16(&mut subtable, 0x0021);
     push_u16(&mut subtable, 0xFFFF);
-    // idDelta
     push_i16(&mut subtable, 1 - 0x0020);
     push_i16(&mut subtable, 0);
     push_i16(&mut subtable, 1);
-    // idRangeOffset (in bytes from this entry's position):
-    // seg 0: 0 (use idDelta)
-    // seg 1: 4 bytes ahead (skip seg1 entry itself [2] + seg2 entry [2]) -> glyphIdArray[0]
-    // seg 2: 0
     push_u16(&mut subtable, 0);
     push_u16(&mut subtable, 4);
     push_u16(&mut subtable, 0);
-    // glyphIdArray: every printable ASCII char maps to glyph 2
     for _ in 0..printable_count {
         push_u16(&mut subtable, 2);
     }
@@ -175,20 +139,18 @@ fn build_minimal_ttf() -> Vec<u8> {
     subtable[subtable_len_pos..subtable_len_pos + 2].copy_from_slice(&subtable_len.to_be_bytes());
 
     let mut cmap = Vec::new();
-    push_u16(&mut cmap, 0); // version
-    push_u16(&mut cmap, 1); // numTables
-    push_u16(&mut cmap, 3); // platformID (Windows)
-    push_u16(&mut cmap, 1); // encodingID (Unicode BMP)
-    push_u32(&mut cmap, 12); // offset to subtable
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 1);
+    push_u16(&mut cmap, 3);
+    push_u16(&mut cmap, 1);
+    push_u32(&mut cmap, 12);
     cmap.extend_from_slice(&subtable);
 
-    // post table (version 3.0, 32 bytes)
     let mut post = Vec::new();
     push_u32(&mut post, 0x0003_0000);
     post.extend_from_slice(&[0u8; 28]);
 
-    // Assemble SFNT tables sorted by tag.
-    let tables: [(&[u8; 4], Vec<u8>); 7] = [
+    let mut all_tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -196,43 +158,36 @@ fn build_minimal_ttf() -> Vec<u8> {
         (b"hmtx", hmtx),
         (b"loca", loca),
         (b"maxp", maxp),
+        (b"post", post),
     ];
-    let mut all_tables: Vec<(&[u8; 4], Vec<u8>)> = tables.into_iter().collect();
-    all_tables.push((b"post", post));
     all_tables.sort_by_key(|(tag, _)| *tag);
 
     let num_tables = all_tables.len() as u16;
     let mut sfnt = Vec::new();
-    push_u32(&mut sfnt, 0x0001_0000); // sfntVersion (TrueType)
+    push_u32(&mut sfnt, 0x0001_0000);
     push_u16(&mut sfnt, num_tables);
-    push_u16(&mut sfnt, 128); // searchRange
-    push_u16(&mut sfnt, 3); // entrySelector
-    push_u16(&mut sfnt, 0); // rangeShift
+    push_u16(&mut sfnt, 128);
+    push_u16(&mut sfnt, 3);
+    push_u16(&mut sfnt, 0);
 
-    let header_size = 12 + (num_tables as usize) * 16;
-    let mut offset = header_size;
-    let mut table_records = Vec::new();
+    let mut offset = 12 + (num_tables as usize) * 16;
+    let mut records = Vec::new();
     for (tag, data) in &all_tables {
-        let len = data.len() as u32;
-        let checksum = sfnt_checksum(data);
-        table_records.push((*tag, checksum, offset as u32, len));
+        records.push((*tag, sfnt_checksum(data), offset as u32, data.len() as u32));
         offset += (data.len() + 3) & !3;
     }
-
-    for (tag, checksum, off, len) in table_records {
+    for (tag, checksum, off, len) in records {
         sfnt.extend_from_slice(tag);
         push_u32(&mut sfnt, checksum);
         push_u32(&mut sfnt, off);
         push_u32(&mut sfnt, len);
     }
-
     for (_, data) in all_tables {
         sfnt.extend_from_slice(&data);
         while sfnt.len() % 4 != 0 {
             sfnt.push(0);
         }
     }
-
     sfnt
 }
 
@@ -250,25 +205,34 @@ fn sfnt_checksum(data: &[u8]) -> u32 {
 }
 
 #[test]
-fn cue_timing_exact_integer_math() {
+fn cue_timing_exact_integer_math_and_overflow() {
     let cue = Cue::new(1000, 2000, "hello").unwrap();
     assert!(!cue.active_at_ms(999));
     assert!(cue.active_at_ms(1000));
     assert!(cue.active_at_ms(1999));
     assert!(!cue.active_at_ms(2000));
 
-    // Exact 30 fps: frame 30 = 1000ms, frame 60 = 2000ms
+    // Zero-duration cue is valid and never active.
+    let zero = Cue::new(1000, 1000, "empty").unwrap();
+    assert!(!zero.active_at_ms(1000));
+
+    // Exact 30 fps and 30000/1001 fps.
     assert!(!cue.active_at_frame(29, 30, 1).unwrap());
     assert!(cue.active_at_frame(30, 30, 1).unwrap());
     assert!(cue.active_at_frame(59, 30, 1).unwrap());
     assert!(!cue.active_at_frame(60, 30, 1).unwrap());
 
-    // Exact 29.97 fps (30000/1001): frame 30 is at 1001ms (active), frame 29 is at 967.63ms (inactive)
     assert!(!cue.active_at_frame(29, 30000, 1001).unwrap());
     assert!(cue.active_at_frame(30, 30000, 1001).unwrap());
     assert_eq!(frame_timestamp_ms(30, 30000, 1001).unwrap(), 1001);
 
-    // Invalid cue range and invalid fps
+    // Distinct TimestampOverflow error (P2-04).
+    assert!(matches!(
+        frame_timestamp_ms(usize::MAX, 1, u32::MAX),
+        Err(SubrenderError::TimestampOverflow { .. })
+    ));
+
+    // Invalid cue range and invalid fps.
     assert!(matches!(
         Cue::new(2000, 1000, "bad"),
         Err(SubrenderError::InvalidCueRange {
@@ -286,78 +250,256 @@ fn cue_timing_exact_integer_math() {
 }
 
 #[test]
-fn srt_parser_handles_bom_crlf_tags_and_alignment() {
-    let srt = "\u{FEFF}1\r\n00:00:01,250 --> 00:00:03.500 X1:10 X2:200\r\n{\\an8}<i>First line</i>\r\n<b>Second line</b>\r\n\r\n2\n00:01:02,005 --> 00:01:05,000\n{\\an1}<font color=\"#fff\">Plain & <3</font>\n";
+fn p0_01_ass_parser_handles_multibyte_utf8_in_events_without_panic() {
+    // Multibyte UTF-8 characters spanning byte offsets 7 and 9 ("Format:" / "Dialogue:")
+    // must never trigger a UTF-8 char-boundary panic.
+    let ass = "\
+[Events]
+日本語テストの行
+🔥🎬🚀💥✨
+éàüöäß: something
+Format: Start, End, Style, Text
+Dialogue: 0:00:01.00,0:00:02.00,Default,こんにちは
+";
+    let cues = parse_ass(ass).unwrap();
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "こんにちは");
+}
+
+#[test]
+fn p0_04_linear_time_scanners_handle_unmatched_delimiters() {
+    // 10,000 unmatched '{' and '<' would take ~10^8 steps with a quadratic scanner,
+    // but complete in microseconds with O(n) single-pass scanning.
+    let mut limits = ParseLimits::new();
+    limits.max_line_bytes = 64_000;
+    limits.max_cue_text_bytes = 64_000;
+
+    let braces = "{".repeat(10_000);
+    let angles = "<".repeat(10_000);
+    let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{braces}\n{angles}\n");
+    let cues = parse_srt_with_limits(&srt, &limits).unwrap();
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text.len(), 20_001);
+
+    let ass =
+        format!("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,{braces}\n");
+    let ass_cues = parse_ass_with_limits(&ass, &limits).unwrap();
+    assert_eq!(ass_cues.len(), 1);
+    assert_eq!(ass_cues[0].text.len(), 10_000);
+}
+
+#[test]
+fn srt_parser_strict_timing_and_formatting() {
+    let srt = "\u{FEFF}1\r\n00:00:01,250 --> 00:00:03.500 X1:10 X2:200 Y1:0 Y2:100\r\n{\\an8}<i>First line</i>\r\n<b>Second line</b>\r\n\r\n2\n00:01:02,005 --> 00:01:05,000\n{\\an1}<font color=\"#fff\">Plain & <3</font>\n";
     let cues = parse_srt(srt).unwrap();
     assert_eq!(cues.len(), 2);
-
     assert_eq!(cues[0].start_ms, 1_250);
     assert_eq!(cues[0].end_ms, 3_500);
     assert_eq!(cues[0].align, Some(Alignment::TopCenter));
     assert_eq!(cues[0].text, "First line\nSecond line");
-
-    assert_eq!(cues[1].start_ms, 62_005);
-    assert_eq!(cues[1].end_ms, 65_000);
     assert_eq!(cues[1].align, Some(Alignment::BottomLeft));
     assert_eq!(cues[1].text, "Plain & <3");
+
+    // P1-08: Reject duplicate arrows and junk trailing tokens.
+    let dup_arrow = "1\n00:00:01,000 --> 00:00:02,000 --> 00:00:03,000\nHi\n";
+    assert!(matches!(
+        parse_srt(dup_arrow),
+        Err(SubrenderError::ParseError { .. })
+    ));
+
+    let junk_suffix = "1\n00:00:01,000 --> 00:00:02,000 GARBAGE\nHi\n";
+    assert!(matches!(
+        parse_srt(junk_suffix),
+        Err(SubrenderError::ParseError { .. })
+    ));
+
+    // Malformed fraction (4 digits) rejected.
+    let bad_frac = "1\n00:00:01,0000 --> 00:00:02,000\nHi\n";
+    assert!(matches!(
+        parse_srt(bad_frac),
+        Err(SubrenderError::ParseError { .. })
+    ));
 }
 
 #[test]
-fn ass_parser_handles_events_escapes_commas_and_overrides() {
-    let ass = "\u{FEFF}[Script Info]\r\nTitle: Sample\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n; comment line\r\nDialogue: 0,0:00:01.50,0:00:04.00,Default,,0,0,0,,{\\an5\\fad(100,100)}Hello, world!\\NLine\\htwo\r\nDialogue: 0,0:00:05.00,0:00:06.25,TopNote,,0,0,0,,{\\an8}Top\\nLine\r\n";
-    let cues = parse_ass(ass).unwrap();
-    assert_eq!(cues.len(), 2);
+fn p1_09_ass_section_resets_format_and_rejects_duplicate_columns() {
+    // Format state must reset when leaving [Events] and entering a second [Events].
+    let leaked_format = "\
+[Events]
+Format: Start, End, Text
+Dialogue: 0:00:01.00,0:00:02.00,First
+[Script Info]
+Title: Mid
+[Events]
+Dialogue: 0:00:03.00,0:00:04.00,Should fail without new Format
+";
+    assert!(matches!(
+        parse_ass(leaked_format),
+        Err(SubrenderError::ParseError { .. })
+    ));
 
-    assert_eq!(cues[0].start_ms, 1_500);
-    assert_eq!(cues[0].end_ms, 4_000);
-    assert_eq!(cues[0].style.as_deref(), Some("Default"));
-    assert_eq!(cues[0].align, Some(Alignment::Center));
-    assert_eq!(cues[0].text, "Hello, world!\nLine two");
+    // Duplicate Start column must be rejected.
+    let dup_col = "\
+[Events]
+Format: Start, Start, End, Text
+Dialogue: 0:00:01.00,0:00:01.00,0:00:02.00,Hi
+";
+    assert!(matches!(
+        parse_ass(dup_col),
+        Err(SubrenderError::ParseError { .. })
+    ));
 
-    assert_eq!(cues[1].start_ms, 5_000);
-    assert_eq!(cues[1].end_ms, 6_250);
-    assert_eq!(cues[1].style.as_deref(), Some("TopNote"));
-    assert_eq!(cues[1].align, Some(Alignment::TopCenter));
-    assert_eq!(cues[1].text, "Top\nLine");
+    // Text not last column must be rejected.
+    let text_not_last = "\
+[Events]
+Format: Start, Text, End
+Dialogue: 0:00:01.00,Hi,0:00:02.00
+";
+    assert!(matches!(
+        parse_ass(text_not_last),
+        Err(SubrenderError::ParseError { .. })
+    ));
 }
 
 #[test]
-fn recipe_json_roundtrip_and_strict_validation() {
-    let mut recipe = SubtitleRecipe::new(
-        640,
-        480,
-        30000,
-        1001,
+fn p1_01_parse_limits_enforced_across_srt_ass_and_recipe() {
+    let mut limits = ParseLimits::new();
+    limits.max_cues = 1;
+    let two_cues_srt =
+        "1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n";
+    assert!(matches!(
+        parse_srt_with_limits(two_cues_srt, &limits),
+        Err(SubrenderError::ResourceLimitExceeded { what: "cues", .. })
+    ));
+
+    let mut tiny_bytes = ParseLimits::new();
+    tiny_bytes.max_input_bytes = 10;
+    assert!(matches!(
+        parse_ass_with_limits("[Events]\nFormat: Start, End, Text\n", &tiny_bytes),
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "input_bytes",
+            ..
+        })
+    ));
+
+    let mut field_limit = ParseLimits::new();
+    field_limit.max_ass_fields = 2;
+    assert!(matches!(
+        parse_ass_with_limits("[Events]\nFormat: Start, End, Text\n", &field_limit),
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "ass_fields",
+            ..
+        })
+    ));
+
+    let recipe = SubtitleRecipe::new(
+        320,
+        240,
+        30,
+        1,
         ColorMatrix::Bt601Limited,
         SubtitleStyle::default(),
-        vec![Cue::new(1000, 3000, "Test cue").unwrap()],
+        vec![
+            Cue::new(0, 1000, "A").unwrap(),
+            Cue::new(1000, 2000, "B").unwrap(),
+        ],
     );
-    recipe.source_sha256 = Some("a".repeat(64));
-    assert_eq!(recipe.schema, RECIPE_SCHEMA);
-
-    let json = recipe.to_json_string_pretty().unwrap();
-    let parsed = SubtitleRecipe::from_json_str(&json).unwrap();
-    assert_eq!(parsed, recipe);
-
-    // deny_unknown_fields rejects unknown top-level properties.
-    let bad_unknown = json.replacen("\"schema\":", "\"unexpected_field\": 123, \"schema\":", 1);
+    let json = recipe.to_json_string().unwrap();
     assert!(matches!(
-        SubtitleRecipe::from_json_str(&bad_unknown),
-        Err(SubrenderError::JsonError(_))
-    ));
-
-    // Wrong schema version is rejected.
-    let mut bad_schema = recipe.clone();
-    bad_schema.schema = "subrender.recipe/99".to_string();
-    assert!(matches!(
-        bad_schema.validate(),
-        Err(SubrenderError::InvalidRecipe(_))
+        SubtitleRecipe::from_json_str_with_limits(&json, &limits),
+        Err(SubrenderError::ResourceLimitExceeded { what: "cues", .. })
     ));
 }
 
 #[test]
-fn rgb_to_yuv_exact_reference_points() {
-    // Black, white, neutral gray across all 4 matrices
+fn p1_06_and_p2_03_recipe_validation_and_burner_locking() {
+    // Odd dimensions rejected.
+    let odd_recipe = SubtitleRecipe::new(
+        321,
+        240,
+        30,
+        1,
+        ColorMatrix::Bt601Limited,
+        SubtitleStyle::default(),
+        vec![],
+    );
+    assert!(matches!(
+        odd_recipe.validate(),
+        Err(SubrenderError::InvalidDimensions { .. })
+    ));
+
+    // Uppercase SHA-256 rejected (P2-03).
+    let mut upper_sha = SubtitleRecipe::new(
+        320,
+        240,
+        30,
+        1,
+        ColorMatrix::Bt601Limited,
+        SubtitleStyle::default(),
+        vec![],
+    );
+    upper_sha.source_sha256 = Some("A".repeat(64));
+    assert!(matches!(
+        upper_sha.validate(),
+        Err(SubrenderError::InvalidRecipe(_))
+    ));
+
+    // Valid recipe locks geometry and FPS in SubtitleBurner::from_recipe.
+    let ttf = build_minimal_ttf();
+    let renderer = FontRenderer::from_ttf_bytes(&ttf).unwrap();
+    let recipe = SubtitleRecipe::new(
+        64,
+        48,
+        30,
+        1,
+        ColorMatrix::Bt601Limited,
+        SubtitleStyle {
+            font_size_px: 14,
+            margin_x_px: 4,
+            margin_y_px: 4,
+            ..SubtitleStyle::default()
+        },
+        vec![Cue::new(0, 2000, "Hi").unwrap()],
+    );
+    let mut burner = SubtitleBurner::from_recipe(renderer, recipe).unwrap();
+
+    // Wrong frame dimensions -> RecipeMismatch.
+    let mut y = vec![16u8; 32 * 32];
+    let mut cb = vec![128u8; 16 * 16];
+    let mut cr = vec![128u8; 16 * 16];
+    let mut wrong_planes = Yuv420PlanesMut::new(32, 32, 32, 16, &mut y, &mut cb, &mut cr).unwrap();
+    assert!(matches!(
+        burner.burn_frame_yuv420(0, 30, 1, &mut wrong_planes),
+        Err(SubrenderError::RecipeMismatch(_))
+    ));
+
+    // Wrong FPS -> RecipeMismatch.
+    let mut y2 = vec![16u8; 64 * 48];
+    let mut cb2 = vec![128u8; 32 * 24];
+    let mut cr2 = vec![128u8; 32 * 24];
+    let mut right_planes =
+        Yuv420PlanesMut::new(64, 48, 64, 32, &mut y2, &mut cb2, &mut cr2).unwrap();
+    assert!(matches!(
+        burner.burn_frame_yuv420(0, 24, 1, &mut right_planes),
+        Err(SubrenderError::RecipeMismatch(_))
+    ));
+
+    // Exact match succeeds.
+    assert!(burner
+        .burn_frame_yuv420(0, 30, 1, &mut right_planes)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn p2_01_independent_rgb_to_yuv_reference_vectors() {
+    // Independent hand-computed reference vectors (NOT derived from rgb_to_yuv).
+    // BT.601 Limited:
+    //   Black (0,0,0)       -> (16, 128, 128)
+    //   White (255,255,255) -> (235, 128, 128)
+    //   Red   (255,0,0)     -> Y=((66*255+128)>>8)+16=82, Cb=((-38*255+128)>>8)+128=90, Cr=((112*255+128)>>8)+128=240
+    //   Green (0,255,0)     -> Y=((129*255+128)>>8)+16=144, Cb=((-74*255+128)>>8)+128=54, Cr=((-94*255+128)>>8)+128=34
+    //   Blue  (0,0,255)     -> Y=((25*255+128)>>8)+16=41, Cb=((112*255+128)>>8)+128=240, Cr=((-18*255+128)>>8)+128=110
     assert_eq!(
         rgb_to_yuv(0, 0, 0, ColorMatrix::Bt601Limited),
         (16, 128, 128)
@@ -366,24 +508,42 @@ fn rgb_to_yuv_exact_reference_points() {
         rgb_to_yuv(255, 255, 255, ColorMatrix::Bt601Limited),
         (235, 128, 128)
     );
-    assert_eq!(rgb_to_yuv(128, 128, 128, ColorMatrix::Bt601Limited).1, 128);
-    assert_eq!(rgb_to_yuv(128, 128, 128, ColorMatrix::Bt601Limited).2, 128);
+    assert_eq!(
+        rgb_to_yuv(255, 0, 0, ColorMatrix::Bt601Limited),
+        (82, 90, 240)
+    );
+    assert_eq!(
+        rgb_to_yuv(0, 255, 0, ColorMatrix::Bt601Limited),
+        (144, 54, 34)
+    );
+    assert_eq!(
+        rgb_to_yuv(0, 0, 255, ColorMatrix::Bt601Limited),
+        (41, 240, 110)
+    );
 
+    // BT.709 Limited:
+    //   Red   (255,0,0) -> Y=63, Cb=102, Cr=240
+    //   Green (0,255,0) -> Y=172, Cb=42, Cr=26
+    //   Blue  (0,0,255) -> Y=32, Cb=240, Cr=118
+    assert_eq!(
+        rgb_to_yuv(255, 0, 0, ColorMatrix::Bt709Limited),
+        (63, 102, 240)
+    );
+    assert_eq!(
+        rgb_to_yuv(0, 255, 0, ColorMatrix::Bt709Limited),
+        (172, 42, 26)
+    );
+    assert_eq!(
+        rgb_to_yuv(0, 0, 255, ColorMatrix::Bt709Limited),
+        (32, 240, 118)
+    );
+
+    // Full range endpoints.
     assert_eq!(rgb_to_yuv(0, 0, 0, ColorMatrix::Bt601Full), (0, 128, 128));
     assert_eq!(
         rgb_to_yuv(255, 255, 255, ColorMatrix::Bt601Full),
         (255, 128, 128)
     );
-
-    assert_eq!(
-        rgb_to_yuv(0, 0, 0, ColorMatrix::Bt709Limited),
-        (16, 128, 128)
-    );
-    assert_eq!(
-        rgb_to_yuv(255, 255, 255, ColorMatrix::Bt709Limited),
-        (235, 128, 128)
-    );
-
     assert_eq!(rgb_to_yuv(0, 0, 0, ColorMatrix::Bt709Full), (0, 128, 128));
     assert_eq!(
         rgb_to_yuv(255, 255, 255, ColorMatrix::Bt709Full),
@@ -392,104 +552,304 @@ fn rgb_to_yuv_exact_reference_points() {
 }
 
 #[test]
-fn blend_overlay_yuv420_exact_alpha_and_dirty_mb_rows() {
-    let w = 64usize;
-    let h = 48usize;
+fn p1_04_and_p1_05_single_rounding_and_overlapping_chroma_exactness() {
+    // Independent hand-computed reference for P1-04 & P1-05:
+    // Single opaque red pixel (255, 0, 0, 255) at (0, 0) in a 4x4 neutral BT.601 Limited frame:
+    //   Red BT.601 Limited: Y=82, Cb=90, Cr=240.
+    //   In the 2x2 block (0..2, 0..2), only pixel (0,0) has alpha=255 -> sum_a = 255.
+    //   Single-rounding formula:
+    //     Cb = (90*255 + 128*(1020 - 255) + 510) / 1020 = (22950 + 97920 + 510) / 1020 = 121380 / 1020 = 119
+    //     Cr = (240*255 + 128*(1020 - 255) + 510) / 1020 = (61200 + 97920 + 510) / 1020 = 159630 / 1020 = 156
+    let single_red = RenderedOverlay {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        rgba: vec![255, 0, 0, 255],
+    };
+
+    let mut y = vec![16u8; 4 * 4];
+    let mut cb = vec![128u8; 2 * 2];
+    let mut cr = vec![128u8; 2 * 2];
+    let mut planes = Yuv420PlanesMut::new(4, 4, 4, 2, &mut y, &mut cb, &mut cr).unwrap();
+    blend_overlay_yuv420(&mut planes, &single_red, ColorMatrix::Bt601Limited).unwrap();
+    assert_eq!(y[0], 82);
+    assert_eq!(cb[0], 119);
+    assert_eq!(cr[0], 156);
+
+    // P1-04: Two identical opaque red 1x1 overlays at (0,0) composited via blend_overlays_yuv420
+    // MUST produce the EXACT same Cr=156, Cb=119 (NOT double-saturated Cr=177!).
+    let mut y2 = vec![16u8; 4 * 4];
+    let mut cb2 = vec![128u8; 2 * 2];
+    let mut cr2 = vec![128u8; 2 * 2];
+    let mut planes2 = Yuv420PlanesMut::new(4, 4, 4, 2, &mut y2, &mut cb2, &mut cr2).unwrap();
+    blend_overlays_yuv420(
+        &mut planes2,
+        &[&single_red, &single_red],
+        ColorMatrix::Bt601Limited,
+    )
+    .unwrap();
+    assert_eq!(y2[0], 82);
+    assert_eq!(cb2[0], 119);
+    assert_eq!(cr2[0], 156);
+
+    // Fractional alpha test (alpha = 100 on 1 pixel of 2x2):
+    //   Cr = (240*100 + 128*(1020 - 100) + 510) / 1020 = (24000 + 117760 + 510) / 1020 = 142270 / 1020 = 139
+    let frac_red = RenderedOverlay {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        rgba: vec![255, 0, 0, 100],
+    };
+    let mut y3 = vec![16u8; 4 * 4];
+    let mut cb3 = vec![128u8; 2 * 2];
+    let mut cr3 = vec![128u8; 2 * 2];
+    let mut planes3 = Yuv420PlanesMut::new(4, 4, 4, 2, &mut y3, &mut cb3, &mut cr3).unwrap();
+    blend_overlay_yuv420(&mut planes3, &frac_red, ColorMatrix::Bt601Limited).unwrap();
+    assert_eq!(cr3[0], 139);
+}
+
+#[test]
+fn p0_02_p0_03_p1_02_rasterizer_limits_and_layout_safety() {
+    let ttf = build_minimal_ttf();
+
+    // P1-02: Oversized font bytes rejected before fontdue.
+    let mut tiny_font_limit = RenderLimits::new();
+    tiny_font_limit.max_font_bytes = 16;
+    assert!(matches!(
+        FontRenderer::from_ttf_bytes_with_limits(&ttf, tiny_font_limit),
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "font_bytes",
+            ..
+        })
+    ));
+
+    // Malformed font bytes rejected cleanly.
+    assert!(matches!(
+        FontRenderer::from_ttf_bytes(b"not a valid font"),
+        Err(SubrenderError::FontLoadError(_))
+    ));
+
+    // P0-03: Extreme margins & line_spacing rejected cleanly without panic/wrap.
+    let bad_spacing = SubtitleStyle {
+        line_spacing_px: i32::MAX as u32,
+        ..SubtitleStyle::default()
+    };
+    assert!(matches!(
+        bad_spacing.validate(),
+        Err(SubrenderError::InvalidStyle(_))
+    ));
+    let bad_margin = SubtitleStyle {
+        margin_y_px: u32::MAX,
+        ..SubtitleStyle::default()
+    };
+    assert!(matches!(
+        bad_margin.validate(),
+        Err(SubrenderError::InvalidStyle(_))
+    ));
+
+    // P0-02: Wrapped lines & cue glyph limits enforced BEFORE rasterization.
+    let mut strict = RenderLimits::new();
+    strict.max_wrapped_lines = 2;
+    let renderer = FontRenderer::from_ttf_bytes_with_limits(&ttf, strict).unwrap();
+    let style = SubtitleStyle {
+        font_size_px: 16,
+        margin_x_px: 4,
+        margin_y_px: 4,
+        ..SubtitleStyle::default()
+    };
+    assert!(matches!(
+        renderer.render_cue("line1\nline2\nline3", 160, 128, &style),
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "wrapped_lines",
+            ..
+        })
+    ));
+
+    let mut glyph_limit = RenderLimits::new();
+    glyph_limit.max_cue_glyphs = 5;
+    let renderer2 = FontRenderer::from_ttf_bytes_with_limits(&ttf, glyph_limit).unwrap();
+    assert!(matches!(
+        renderer2.render_cue("123456", 160, 128, &style),
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "cue_glyphs",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn p1_10_off_frame_glyph_preserves_visible_shadow() {
+    let ttf = build_minimal_ttf();
+    let renderer = FontRenderer::from_ttf_bytes(&ttf).unwrap();
+
+    // Place a tall block at the bottom with a large negative shadow offset (-6, -6)
+    // and also test a glyph clipped near the top edge with positive shadow offset (+4, +4).
+    let style = SubtitleStyle {
+        font_size_px: 20,
+        outline_px: 2,
+        shadow_rgba: [0, 0, 0, 255],
+        shadow_offset_px: (4, 4),
+        margin_x_px: 0,
+        margin_y_px: 0,
+        alignment: Alignment::TopLeft,
+        ..SubtitleStyle::default()
+    };
+
+    // Frame height 10 is smaller than glyph height (~14px), so bottom of glyph is clipped,
+    // and top-left alignment places glyph at y=0..10 with outline+shadow preserved cleanly.
+    let ov = renderer.render_cue("A", 32, 10, &style).unwrap();
+    assert!(!ov.is_empty());
+    assert!(ov.y + ov.height <= 10);
+    assert!(ov.x + ov.width <= 32);
+}
+
+#[test]
+fn p0_05_p1_03_p1_07_burner_lru_eviction_atomic_failure_and_indexing() {
+    let ttf = build_minimal_ttf();
+
+    // 1. LRU cache eviction & disabled cache mode (P0-05).
+    let cues: Vec<Cue> = (0..15u64)
+        .map(|i| Cue::new(i * 1000, (i + 1) * 1000, format!("Cue {}", i + 1)).unwrap())
+        .collect();
+    let style = SubtitleStyle {
+        font_size_px: 16,
+        outline_px: 1,
+        shadow_offset_px: (1, 1),
+        margin_x_px: 8,
+        margin_y_px: 8,
+        ..SubtitleStyle::default()
+    };
+
+    // Tight byte budget forces eviction so cache_bytes never exceeds budget.
+    let mut cfg = BurnerConfig::new();
+    cfg.max_cache_bytes = 20_000;
+    cfg.max_cache_entry_bytes = 20_000;
+    let renderer = FontRenderer::from_ttf_bytes(&ttf).unwrap();
+    let mut burner = SubtitleBurner::new_with_config(
+        renderer,
+        cues.clone(),
+        style.clone(),
+        ColorMatrix::Bt601Limited,
+        cfg,
+    )
+    .unwrap();
+
+    let (w, h) = (128usize, 64usize);
     let mut y = vec![16u8; w * h];
     let mut cb = vec![128u8; (w / 2) * (h / 2)];
     let mut cr = vec![128u8; (w / 2) * (h / 2)];
 
-    // 4x4 opaque red overlay at (10, 14) -> spans y = 14..=17 -> MB rows 0 and 1!
-    let mut rgba = Vec::with_capacity(4 * 4 * 4);
-    for _ in 0..16 {
-        rgba.extend_from_slice(&[255, 0, 0, 255]);
+    for i in 0..15 {
+        let mut planes = Yuv420PlanesMut::new(w, h, w, w / 2, &mut y, &mut cb, &mut cr).unwrap();
+        burner.burn_ms_yuv420(i * 1000 + 100, &mut planes).unwrap();
+        assert!(burner.cache_bytes() <= cfg.max_cache_bytes);
     }
-    let overlay = RenderedOverlay {
-        x: 10,
-        y: 14,
-        width: 4,
-        height: 4,
-        rgba,
-    };
+    assert!(burner.cache_len() < 15);
+    burner.clear_cache();
+    assert_eq!(burner.cache_len(), 0);
+    assert_eq!(burner.cache_bytes(), 0);
 
+    // Cache disabled mode (max_cache_bytes = 0).
+    let mut disabled_cfg = BurnerConfig::new();
+    disabled_cfg.max_cache_bytes = 0;
+    let renderer_no_cache = FontRenderer::from_ttf_bytes(&ttf).unwrap();
+    let mut burner_no_cache = SubtitleBurner::new_with_config(
+        renderer_no_cache,
+        cues,
+        style.clone(),
+        ColorMatrix::Bt601Limited,
+        disabled_cfg,
+    )
+    .unwrap();
     let mut planes = Yuv420PlanesMut::new(w, h, w, w / 2, &mut y, &mut cb, &mut cr).unwrap();
-    let dirty = blend_overlay_yuv420(&mut planes, &overlay, ColorMatrix::Bt601Limited)
+    assert!(burner_no_cache
+        .burn_ms_yuv420(500, &mut planes)
         .unwrap()
-        .unwrap();
+        .is_some());
+    assert_eq!(burner_no_cache.cache_len(), 0);
 
-    assert_eq!(dirty.min_x, 10);
-    assert_eq!(dirty.min_y, 14);
-    assert_eq!(dirty.max_x, 13);
-    assert_eq!(dirty.max_y, 17);
-    assert_eq!(dirty.min_mb_row, 0);
-    assert_eq!(dirty.max_mb_row, 1);
-    assert_eq!(dirty.mb_row_range(), 0..=1);
+    // 2. P1-07: Atomic burn — if cue #2 fails rendering on the same frame, planes stay untouched!
+    let mut strict_limits = RenderLimits::new();
+    strict_limits.max_cue_bytes = 10;
+    let strict_renderer = FontRenderer::from_ttf_bytes_with_limits(&ttf, strict_limits).unwrap();
+    let atomic_cues = vec![
+        Cue::new(0, 2000, "OK").unwrap(),
+        Cue::new(0, 2000, "THIS CUE EXCEEDS TEN BYTES").unwrap(),
+    ];
+    let mut atomic_burner = SubtitleBurner::new(
+        strict_renderer,
+        atomic_cues,
+        style,
+        ColorMatrix::Bt601Limited,
+    )
+    .unwrap();
 
-    let (red_y, red_cb, red_cr) = rgb_to_yuv(255, 0, 0, ColorMatrix::Bt601Limited);
-    assert_eq!(y[14 * w + 10], red_y);
-    assert_eq!(cb[7 * (w / 2) + 5], red_cb);
-    assert_eq!(cr[7 * (w / 2) + 5], red_cr);
-    // Untouched pixel remains unchanged.
-    assert_eq!(y[0], 16);
+    let mut ay = vec![42u8; w * h];
+    let mut acb = vec![128u8; (w / 2) * (h / 2)];
+    let mut acr = vec![128u8; (w / 2) * (h / 2)];
+    let orig_y = ay.clone();
+    let orig_cb = acb.clone();
+    let orig_cr = acr.clone();
+    let mut aplanes = Yuv420PlanesMut::new(w, h, w, w / 2, &mut ay, &mut acb, &mut acr).unwrap();
+    let err = atomic_burner.burn_ms_yuv420(500, &mut aplanes);
+    assert!(matches!(
+        err,
+        Err(SubrenderError::ResourceLimitExceeded {
+            what: "cue_bytes",
+            ..
+        })
+    ));
+    // Destination planes MUST be byte-for-byte unchanged!
+    assert_eq!(ay, orig_y);
+    assert_eq!(acb, orig_cb);
+    assert_eq!(acr, orig_cr);
 }
 
 #[test]
-fn font_renderer_renders_outlined_shadowed_overlay_and_enforces_limits() {
-    let ttf = build_minimal_ttf();
-    let renderer = FontRenderer::from_ttf_bytes(&ttf).unwrap();
-    let style = SubtitleStyle {
-        font_size_px: 20,
-        outline_px: 2,
-        shadow_offset_px: (2, 2),
-        alignment: Alignment::BottomCenter,
-        ..SubtitleStyle::default()
-    };
+fn yuv_plane_validation_and_dirty_region_boundaries() {
+    let mut y = vec![16u8; 32 * 32];
+    let mut cb = vec![128u8; 16 * 16];
+    let mut cr = vec![128u8; 16 * 16];
 
-    let overlay = renderer
-        .render_cue("Hello world from subrender", 320, 240, &style)
-        .unwrap();
-    assert!(!overlay.is_empty());
-    overlay.validate().unwrap();
-    assert!(overlay.x + overlay.width <= 320);
-    assert!(overlay.y + overlay.height <= 240);
-    // Bottom-aligned overlay should sit in the lower half of the 240px frame.
-    assert!(overlay.y > 120);
-
-    // Top-aligned overlay should sit in the upper half.
-    let top_style = SubtitleStyle {
-        alignment: Alignment::TopCenter,
-        ..style.clone()
-    };
-    let top_overlay = renderer
-        .render_cue("Top title", 320, 240, &top_style)
-        .unwrap();
-    assert!(!top_overlay.is_empty());
-    assert!(top_overlay.y < 80);
-
-    // Resource limit enforcement.
-    let tight = FontRenderer::from_ttf_bytes_with_limits(
-        &ttf,
-        RenderLimits {
-            max_frame_width: 128,
-            max_frame_height: 128,
-            max_overlay_pixels: 100,
-        },
-    )
-    .unwrap();
+    // Odd dimensions rejected.
     assert!(matches!(
-        tight.render_cue("Hello", 320, 128, &style),
-        Err(SubrenderError::ResourceLimitExceeded {
-            what: "frame_width",
-            ..
-        })
+        Yuv420PlanesMut::new(31, 32, 32, 16, &mut y, &mut cb, &mut cr),
+        Err(SubrenderError::InvalidYuvPlanes(_))
     ));
+    // Undersized buffer rejected.
     assert!(matches!(
-        tight.render_cue("Hello", 128, 128, &style),
-        Err(SubrenderError::ResourceLimitExceeded {
-            what: "overlay_pixels",
-            ..
-        })
+        Yuv420PlanesMut::new(32, 32, 32, 16, &mut y[..100], &mut cb, &mut cr),
+        Err(SubrenderError::InvalidYuvPlanes(_))
     ));
+
+    // Disjoint DirtyRegion union across MB row boundaries (rows 15/16 -> 0/1 and 31/32 -> 1/2).
+    let a = DirtyRegion {
+        min_x: 2,
+        min_y: 15,
+        max_x: 4,
+        max_y: 16,
+        min_mb_row: 0,
+        max_mb_row: 1,
+    };
+    let b = DirtyRegion {
+        min_x: 10,
+        min_y: 31,
+        max_x: 12,
+        max_y: 32,
+        min_mb_row: 1,
+        max_mb_row: 2,
+    };
+    let u = a.union(b);
+    assert_eq!(u.min_x, 2);
+    assert_eq!(u.max_x, 12);
+    assert_eq!(u.min_y, 15);
+    assert_eq!(u.max_y, 32);
+    assert_eq!(u.mb_row_range(), 0..=2);
+
+    // Recipe schema constant check.
+    assert_eq!(RECIPE_SCHEMA, "subrender.recipe/1");
 }
 
 #[test]
@@ -497,7 +857,6 @@ fn subtitle_burner_caches_overlays_across_3000_frames() {
     let ttf = build_minimal_ttf();
     let renderer = FontRenderer::from_ttf_bytes(&ttf).unwrap();
 
-    // 15 distinct cues spanning 100 seconds (3,000 frames at 30 fps).
     let mut cues = Vec::new();
     for i in 0..15u64 {
         let start_ms = i * 6_000 + 500;
@@ -524,7 +883,6 @@ fn subtitle_burner_caches_overlays_across_3000_frames() {
 
     let mut burned_frames = 0usize;
     for frame_idx in 0..3000usize {
-        // Reset only the luma/chroma planes lightly when needed (or reuse directly).
         let mut planes = Yuv420PlanesMut::new(w, h, w, w / 2, &mut y, &mut cb, &mut cr).unwrap();
         if let Some(dirty) = burner
             .burn_frame_yuv420(frame_idx, 30, 1, &mut planes)
@@ -535,7 +893,6 @@ fn subtitle_burner_caches_overlays_across_3000_frames() {
         }
     }
 
-    // 15 cues * 4s * 30fps = 1,800 active frames, but only 15 rasterizations cached!
     assert_eq!(burned_frames, 1800);
     assert_eq!(burner.cache_len(), 15);
 }

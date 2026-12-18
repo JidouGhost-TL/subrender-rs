@@ -2,6 +2,7 @@ use std::fmt;
 
 /// Error type returned by all fallible operations in `subrender`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubrenderError {
     /// A cue had `start_ms > end_ms`.
     InvalidCueRange {
@@ -17,6 +18,15 @@ pub enum SubrenderError {
         /// Frame rate denominator.
         fps_den: u32,
     },
+    /// A frame timestamp calculation overflowed `u64` milliseconds.
+    TimestampOverflow {
+        /// Frame index that overflowed.
+        frame_idx: usize,
+        /// Frame rate numerator.
+        fps_num: u32,
+        /// Frame rate denominator.
+        fps_den: u32,
+    },
     /// Failed to parse a subtitle file (SRT or ASS).
     ParseError {
         /// 1-based line number where the error occurred (0 if unknown).
@@ -26,6 +36,8 @@ pub enum SubrenderError {
     },
     /// A `.subrecipe` document failed validation.
     InvalidRecipe(String),
+    /// A burn call did not match the geometry or frame rate locked by a recipe.
+    RecipeMismatch(String),
     /// JSON serialization or deserialization failed.
     JsonError(String),
     /// Font bytes could not be parsed as a valid TrueType/OpenType font.
@@ -76,6 +88,16 @@ impl fmt::Display for SubrenderError {
                     "invalid frame rate: {fps_num}/{fps_den} (both numerator and denominator must be > 0)"
                 )
             }
+            Self::TimestampOverflow {
+                frame_idx,
+                fps_num,
+                fps_den,
+            } => {
+                write!(
+                    f,
+                    "timestamp overflow for frame {frame_idx} at {fps_num}/{fps_den} fps"
+                )
+            }
             Self::ParseError { line, message } => {
                 if *line == 0 {
                     write!(f, "subtitle parse error: {message}")
@@ -84,6 +106,7 @@ impl fmt::Display for SubrenderError {
                 }
             }
             Self::InvalidRecipe(msg) => write!(f, "invalid subtitle recipe: {msg}"),
+            Self::RecipeMismatch(msg) => write!(f, "recipe mismatch: {msg}"),
             Self::JsonError(msg) => write!(f, "JSON error: {msg}"),
             Self::FontLoadError(msg) => write!(f, "failed to load font: {msg}"),
             Self::InvalidStyle(msg) => write!(f, "invalid subtitle style: {msg}"),
