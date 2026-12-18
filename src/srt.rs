@@ -309,18 +309,18 @@ fn parse_fractional_ms(frac: &str, line_no: usize) -> Result<u64, SubrenderError
 }
 
 /// Strips basic inline SRT HTML tags (`<i>`, `<b>`, `<u>`, `<s>`, `<font ...>` and
-/// their closing tags) case-insensitively in strict `O(n)` time while preserving
-/// literal `<` characters that are not part of a recognized tag.
+/// their closing tags) case-insensitively in strict `O(n)` time and zero extra
+/// allocations while preserving literal `<` characters that are not part of a
+/// recognized tag.
 fn strip_basic_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
-    // Monotonic cursor for the next '>' at or after i + 1; None means no '>' remains.
+    // Monotonic cursor for the next '>' strictly after i; None means no '>' remains.
     let mut next_gt: Option<usize> = input.find('>');
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            // Advance monotonic next_gt so it is strictly > i.
             while let Some(gt) = next_gt {
                 if gt > i {
                     break;
@@ -329,12 +329,10 @@ fn strip_basic_html_tags(input: &str) -> String {
             }
             match next_gt {
                 Some(gt) => {
-                    let inner = input[i + 1..gt].trim();
-                    if is_basic_srt_tag(inner) {
+                    if is_basic_srt_tag_at(bytes, i + 1, gt) {
                         i = gt + 1;
                         continue;
                     }
-                    // Not a basic SRT tag; emit literal '<' and advance 1 byte.
                     out.push('<');
                     i += 1;
                     continue;
@@ -354,14 +352,27 @@ fn strip_basic_html_tags(input: &str) -> String {
     out
 }
 
-fn is_basic_srt_tag(inner: &str) -> bool {
-    let trimmed = inner.strip_prefix('/').unwrap_or(inner).trim_start();
-    let tag_name = trimmed
-        .split(|c: char| c.is_ascii_whitespace() || c == '/')
-        .next()
-        .unwrap_or("");
-    matches!(
-        tag_name.to_ascii_lowercase().as_str(),
-        "i" | "b" | "u" | "s" | "font"
-    )
+/// Checks in `O(1)` time (peeking at most 6 bytes, zero allocations) whether
+/// `bytes[start..gt]` begins with a recognized SRT tag name (`i`, `b`, `u`, `s`, `font`,
+/// optionally preceded by `/`) terminated by `>`, `/`, or ASCII whitespace.
+fn is_basic_srt_tag_at(bytes: &[u8], start: usize, gt: usize) -> bool {
+    let mut p = start;
+    if p < gt && bytes[p] == b'/' {
+        p += 1;
+    }
+    let name_start = p;
+    let limit = gt.min(name_start + 5);
+    while p < limit && bytes[p].is_ascii_alphabetic() {
+        p += 1;
+    }
+    let name = &bytes[name_start..p];
+    let recognized = name.eq_ignore_ascii_case(b"i")
+        || name.eq_ignore_ascii_case(b"b")
+        || name.eq_ignore_ascii_case(b"u")
+        || name.eq_ignore_ascii_case(b"s")
+        || name.eq_ignore_ascii_case(b"font");
+    if !recognized {
+        return false;
+    }
+    p == gt || bytes[p].is_ascii_whitespace() || bytes[p] == b'/'
 }

@@ -101,6 +101,9 @@ pub struct BurnerConfig {
     /// Maximum byte size of any single overlay entry eligible for caching (default: 4 MiB).
     /// Larger overlays are still rendered on demand without evicting the entire cache.
     pub max_cache_entry_bytes: usize,
+    /// Maximum aggregate RGBA byte size across all active overlays prepared for a single
+    /// frame (default: 32 MiB). Enforced before modifying destination planes.
+    pub max_frame_overlay_bytes: usize,
     /// Maximum number of simultaneously active cues permitted on a single frame (default: `64`).
     pub max_active_cues: usize,
 }
@@ -110,6 +113,7 @@ impl Default for BurnerConfig {
         Self {
             max_cache_bytes: 16 * 1024 * 1024,
             max_cache_entry_bytes: 4 * 1024 * 1024,
+            max_frame_overlay_bytes: 32 * 1024 * 1024,
             max_active_cues: 64,
         }
     }
@@ -195,13 +199,20 @@ struct CacheEntry {
 /// High-level subtitle burn-in driver with indexed cue lookup, a byte-budgeted LRU
 /// overlay cache, and atomic multi-cue YUV420p compositing.
 ///
+/// # Lookup Complexity
+///
+/// Active-cue lookup uses binary search on `start_ms` combined with prefix-maximum `end_ms`
+/// pruning and sorts matched indices to preserve input order: `O(log N + k log k)` for
+/// typical non-spanning subtitles, and `O(N)` worst-case when cues span the entire timeline.
+///
 /// # Cue Ordering & Collision Behavior
 ///
 /// When multiple cues are active on the same frame, they are painted in their original
 /// input order (later cues paint over earlier cues). If two or more active overlays share
 /// any 2x2 chroma block, they are composited at full RGBA resolution before chroma
-/// downsampling. All active overlays are prepared and validated before any destination
-/// pixel is modified so a failing cue never leaves partial writes.
+/// downsampling. All active overlays are prepared, budgeted against
+/// [`BurnerConfig::max_frame_overlay_bytes`], and validated before any destination pixel is
+/// modified so a failing cue never leaves partial writes.
 #[derive(Debug)]
 pub struct SubtitleBurner {
     renderer: FontRenderer,
@@ -517,6 +528,7 @@ impl SubtitleBurner {
 
         let mut slots = Vec::with_capacity(indices.len());
         let mut uncached: Vec<RenderedOverlay> = Vec::new();
+        let mut frame_overlay_bytes: usize = 0;
         // Track keys rendered/touched in this frame so we don't evict an entry needed by this
         // same frame before Phase 2 blends it!
         let frame_tick_start = self.access_tick.wrapping_add(1);
@@ -532,6 +544,20 @@ impl SubtitleBurner {
 
             // Zero-allocation cache hit check.
             if let Some(entry) = self.cache.get_mut(&lookup as &dyn CacheKeyLookup) {
+                frame_overlay_bytes = frame_overlay_bytes
+                    .checked_add(entry.overlay.rgba.len())
+                    .ok_or(SubrenderError::ResourceLimitExceeded {
+                        what: "frame_overlay_bytes",
+                        actual: usize::MAX,
+                        limit: self.config.max_frame_overlay_bytes,
+                    })?;
+                if frame_overlay_bytes > self.config.max_frame_overlay_bytes {
+                    return Err(SubrenderError::ResourceLimitExceeded {
+                        what: "frame_overlay_bytes",
+                        actual: frame_overlay_bytes,
+                        limit: self.config.max_frame_overlay_bytes,
+                    });
+                }
                 self.access_tick = self.access_tick.wrapping_add(1);
                 entry.last_used = self.access_tick;
                 slots.push(PreparedSlot::Cached(idx));
@@ -548,6 +574,21 @@ impl SubtitleBurner {
                 &effective_style,
             )?;
             overlay.validate()?;
+
+            frame_overlay_bytes = frame_overlay_bytes.checked_add(overlay.rgba.len()).ok_or(
+                SubrenderError::ResourceLimitExceeded {
+                    what: "frame_overlay_bytes",
+                    actual: usize::MAX,
+                    limit: self.config.max_frame_overlay_bytes,
+                },
+            )?;
+            if frame_overlay_bytes > self.config.max_frame_overlay_bytes {
+                return Err(SubrenderError::ResourceLimitExceeded {
+                    what: "frame_overlay_bytes",
+                    actual: frame_overlay_bytes,
+                    limit: self.config.max_frame_overlay_bytes,
+                });
+            }
 
             let entry_bytes = estimate_entry_bytes(&self.cues[idx].text, &overlay);
             let can_cache = self.config.max_cache_bytes > 0

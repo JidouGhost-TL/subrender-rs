@@ -407,9 +407,12 @@ pub fn blend_overlay_yuv420(
 /// earlier ones).
 ///
 /// All planes and overlays are validated before any destination pixel is modified.
-/// When two or more overlays share any 2x2 chroma block, they are composited at full
-/// RGBA resolution first before chroma downsampling so overlapping overlays never
-/// double-saturate shared chroma samples.
+/// Overlap detection across `m` visible overlays runs a horizontal sweep-line on 2x2
+/// chroma-block bounding boxes (`O(m log m)` for disjoint overlays, `O(m^2)` worst case
+/// when many boxes overlap on X). When two or more overlays share any 2x2 chroma block,
+/// they are composited at full RGBA resolution into a bounded union buffer
+/// (capped at [`DEFAULT_MAX_COMPOSITE_PIXELS`]) before chroma downsampling so overlapping
+/// overlays never double-saturate shared chroma samples.
 pub fn blend_overlays_yuv420(
     planes: &mut Yuv420PlanesMut<'_>,
     overlays: &[&RenderedOverlay],
@@ -455,20 +458,21 @@ pub(crate) fn blend_overlays_yuv420_with_limit(
         return blend_overlay_yuv420(planes, visible[0].0, matrix);
     }
 
-    // Check if any pair of visible overlays shares a 2x2 chroma block.
+    // Sweep-line check on 2x2 chroma-block rects sorted by cx0 (O(m log m) when disjoint).
+    let mut chroma_rects: Vec<(usize, usize, usize, usize)> = visible
+        .iter()
+        .map(|&(_, x0, y0, x1, y1)| (x0 / 2, (x1 - 1) / 2, y0 / 2, (y1 - 1) / 2))
+        .collect();
+    chroma_rects.sort_unstable_by_key(|&(cx0, _, cy0, _)| (cx0, cy0));
+
     let mut any_chroma_overlap = false;
-    'outer: for i in 0..visible.len() {
-        let (_, ax0, ay0, ax1, ay1) = visible[i];
-        let acx0 = ax0 / 2;
-        let acy0 = ay0 / 2;
-        let acx1 = (ax1 - 1) / 2;
-        let acy1 = (ay1 - 1) / 2;
-        for &(_, bx0, by0, bx1, by1) in &visible[i + 1..] {
-            let bcx0 = bx0 / 2;
-            let bcy0 = by0 / 2;
-            let bcx1 = (bx1 - 1) / 2;
-            let bcy1 = (by1 - 1) / 2;
-            if acx0 <= bcx1 && bcx0 <= acx1 && acy0 <= bcy1 && bcy0 <= acy1 {
+    'outer: for i in 0..chroma_rects.len() {
+        let (_, acx1, acy0, acy1) = chroma_rects[i];
+        for &(bcx0, _, bcy0, bcy1) in &chroma_rects[i + 1..] {
+            if bcx0 > acx1 {
+                break;
+            }
+            if acy0 <= bcy1 && bcy0 <= acy1 {
                 any_chroma_overlap = true;
                 break 'outer;
             }

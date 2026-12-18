@@ -15,7 +15,7 @@ pub fn parse_ass(input: &str) -> Result<Vec<Cue>, SubrenderError> {
 /// # Format & Strictness Policy
 /// - Parses `[Events]` sections' `Format:` headers and `Dialogue:` entries.
 /// - Resets `Format:` column state whenever a new `[Section]` header is encountered.
-/// - Rejects duplicate recognized columns (`Start`, `End`, `Style`, `Text`) and requires
+/// - Rejects any duplicate column names (case-insensitive) in `Format:` and requires
 ///   `Text` to be the final column so commas inside dialogue text are preserved.
 /// - Converts `\N` and `\n` to newline (`\n`) and `\h` to a breakable space (` `).
 /// - Strips `{...}` override blocks in strict `O(n)` time while mapping `\an1`..`\an9`
@@ -186,37 +186,26 @@ fn parse_event_format(
     let mut text_idx = None;
 
     for (i, col) in cols.iter().enumerate() {
+        if col.is_empty() {
+            return Err(SubrenderError::ParseError {
+                line: line_no,
+                message: "empty column name in ASS [Events] Format".to_string(),
+            });
+        }
+        if cols[..i].iter().any(|prev| prev.eq_ignore_ascii_case(col)) {
+            return Err(SubrenderError::ParseError {
+                line: line_no,
+                message: format!("duplicate '{col}' column in ASS [Events] Format"),
+            });
+        }
+
         if col.eq_ignore_ascii_case("start") {
-            if start_idx.is_some() {
-                return Err(SubrenderError::ParseError {
-                    line: line_no,
-                    message: "duplicate 'Start' column in ASS [Events] Format".to_string(),
-                });
-            }
             start_idx = Some(i);
         } else if col.eq_ignore_ascii_case("end") {
-            if end_idx.is_some() {
-                return Err(SubrenderError::ParseError {
-                    line: line_no,
-                    message: "duplicate 'End' column in ASS [Events] Format".to_string(),
-                });
-            }
             end_idx = Some(i);
         } else if col.eq_ignore_ascii_case("style") {
-            if style_idx.is_some() {
-                return Err(SubrenderError::ParseError {
-                    line: line_no,
-                    message: "duplicate 'Style' column in ASS [Events] Format".to_string(),
-                });
-            }
             style_idx = Some(i);
         } else if col.eq_ignore_ascii_case("text") {
-            if text_idx.is_some() {
-                return Err(SubrenderError::ParseError {
-                    line: line_no,
-                    message: "duplicate 'Text' column in ASS [Events] Format".to_string(),
-                });
-            }
             text_idx = Some(i);
         }
     }
